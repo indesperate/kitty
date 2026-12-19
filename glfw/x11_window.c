@@ -2647,7 +2647,16 @@ _glfwPlatformCreateWindow(_GLFWwindow *window, const _GLFWwndconfig *wndconfig, 
         visual = result->visual;
         depth = result->depth;
         XFree(result);
-    } else {
+    } else if (fbconfig && fbconfig->transparent) {
+        XVisualInfo vi;
+        if (XMatchVisualInfo(_glfw.x11.display, _glfw.x11.screen, 32, TrueColor, &vi) &&
+            _glfwIsVisualTransparentX11(vi.visual)) {
+            visual = vi.visual;
+            depth = vi.depth;
+        }
+    }
+
+    if (!visual) {
         visual = DefaultVisual(_glfw.x11.display, _glfw.x11.screen);
         depth = DefaultDepth(_glfw.x11.display, _glfw.x11.screen);
     }
@@ -2994,12 +3003,72 @@ _glfwPlatformWindowBell(_GLFWwindow *window) {
     return XkbBell(_glfw.x11.display, window->x11.handle, 100, (Atom)0) ? true : false;
 }
 
+static Bool
+isTimePropNotify(Display *display UNUSED, XEvent *event, XPointer pointer UNUSED) {
+    return event->type == PropertyNotify && event->xproperty.window == _glfw.x11.helperWindowHandle &&
+           event->xproperty.atom == _glfw.x11.GLFW_TIME_PROP;
+}
+
+static Time
+getX11ServerTime(void) {
+    if (!_glfw.x11.helperWindowHandle || !_glfw.x11.GLFW_TIME_PROP) return CurrentTime;
+    unsigned char dummy = 0;
+    XChangeProperty(_glfw.x11.display, _glfw.x11.helperWindowHandle, _glfw.x11.GLFW_TIME_PROP, XA_STRING, 8, PropModeAppend, &dummy, 0);
+    XSync(_glfw.x11.display, False);
+    Time ts = CurrentTime;
+    XEvent ev;
+    while (XCheckIfEvent(_glfw.x11.display, &ev, isTimePropNotify, NULL)) {
+        ts = ev.xproperty.time;
+    }
+    return ts;
+}
+
 void
 _glfwPlatformFocusWindow(_GLFWwindow *window) {
-    if (_glfw.x11.NET_ACTIVE_WINDOW) sendEventToWM(window, _glfw.x11.NET_ACTIVE_WINDOW, 1, 0, 0, 0, 0);
-    else if (_glfwPlatformWindowVisible(window)) {
+    const Time ts = getX11ServerTime();
+    if (_glfw.x11.NET_ACTIVE_WINDOW) {
+        if (_glfw.x11.NET_CURRENT_DESKTOP && _glfw.x11.NET_WM_DESKTOP) {
+            unsigned long *winDesktop = NULL, *curDesktop = NULL;
+            const unsigned long winDesktopCount = _glfwGetWindowPropertyX11(window->x11.handle, _glfw.x11.NET_WM_DESKTOP, XA_CARDINAL, (unsigned char **)&winDesktop);
+            const unsigned long curDesktopCount = _glfwGetWindowPropertyX11(_glfw.x11.root, _glfw.x11.NET_CURRENT_DESKTOP, XA_CARDINAL, (unsigned char **)&curDesktop);
+            if (winDesktopCount > 0 && curDesktopCount > 0 && winDesktop && curDesktop &&
+                (winDesktop[0] & 0xffffffffUL) != 0xffffffffUL && winDesktop[0] != curDesktop[0]) {
+                XEvent event = {ClientMessage};
+                event.xclient.window = _glfw.x11.root;
+                event.xclient.format = 32;
+                event.xclient.message_type = _glfw.x11.NET_CURRENT_DESKTOP;
+                event.xclient.data.l[0] = (long)winDesktop[0];
+                event.xclient.data.l[1] = (long)ts;
+                XSendEvent(_glfw.x11.display, _glfw.x11.root, False, SubstructureNotifyMask | SubstructureRedirectMask, &event);
+            }
+            if (winDesktop) XFree(winDesktop);
+            if (curDesktop) XFree(curDesktop);
+        }
+
+        Window curActive = None;
+        Window *activeProp = NULL;
+        if (_glfwGetWindowPropertyX11(_glfw.x11.root, _glfw.x11.NET_ACTIVE_WINDOW, XA_WINDOW, (unsigned char **)&activeProp) > 0 && activeProp) {
+            curActive = activeProp[0];
+        }
+        if (activeProp) XFree(activeProp);
+        if (curActive == None) {
+            int revertTo = RevertToNone;
+            XGetInputFocus(_glfw.x11.display, &curActive, &revertTo);
+        }
+
+        Window active = None;
+        if (curActive != None && curActive != PointerRoot && curActive != window->x11.handle) {
+            for (_GLFWwindow *w = _glfw.windowListHead; w; w = w->next) {
+                if (w->x11.handle == curActive) {
+                    active = curActive;
+                    break;
+                }
+            }
+        }
+        sendEventToWM(window, _glfw.x11.NET_ACTIVE_WINDOW, 2, (long)ts, (long)active, 0, 0);
+    } else if (_glfwPlatformWindowVisible(window)) {
         XRaiseWindow(_glfw.x11.display, window->x11.handle);
-        XSetInputFocus(_glfw.x11.display, window->x11.handle, RevertToParent, CurrentTime);
+        XSetInputFocus(_glfw.x11.display, window->x11.handle, RevertToParent, ts);
     }
 
     XFlush(_glfw.x11.display);

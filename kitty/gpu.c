@@ -5,6 +5,7 @@
  * Distributed under terms of the GPL3 license.
  */
 
+#include "gl_rename.h"
 #include "gpu.h"
 #include "state.h"
 #include "png-reader.h"

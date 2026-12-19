@@ -3827,6 +3827,54 @@ config is not supported.
 )
 
 opt(
+    'renderer',
+    'auto',
+    choices=('auto', 'gl', 'cpu'),
+    long_text="""
+Choose rendering backend. :code:`auto` uses hardware GPU rendering when available
+and automatically falls back to the native CPU renderer on X11 when no hardware
+GPU is available or only software emulation (such as Mesa llvmpipe/lavapipe) is
+present. Set to :code:`cpu` to force the CPU renderer directly, or :code:`gl` to
+force the GPU driver. Can also be overridden via the :envvar:`KITTY_RENDERER`
+environment variable.
+""",
+)
+
+opt(
+    'cpu_render_threads',
+    '-1',
+    option_type='int',
+    long_text="""
+Number of worker threads used by the CPU renderer for parallel row rasterization.
+A negative value (default :code:`-1`) automatically chooses up to 8 threads based
+on available CPU cores. Set to :code:`1` to render strictly single-threaded.
+""",
+)
+
+opt(
+    'cpu_render_color_space',
+    'linear',
+    choices=('linear', 'srgb'),
+    long_text="""
+Color space used for text and alpha blending in the CPU renderer. :code:`linear`
+(default) performs gamma-correct linear-light blending via fast lookup tables
+matching GPU kitty. :code:`srgb` blends directly in 8-bit sRGB space for maximum
+throughput on older CPUs.
+""",
+)
+
+opt(
+    'cpu_render_image_scaling',
+    'bilinear',
+    choices=('bilinear', 'nearest'),
+    long_text="""
+Resampling filter used by the CPU renderer when scaling Kitty Graphics Protocol
+images. :code:`bilinear` (default) produces smooth scaled images with per-image
+tile caching; :code:`nearest` uses faster nearest-neighbor sampling.
+""",
+)
+
+opt(
     'ime_preedit_style',
     'italic underline=dashed',
     option_type='ime_preedit_style',

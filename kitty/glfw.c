@@ -29,6 +29,7 @@ typedef struct mouse_cursor {
 } mouse_cursor;
 
 static mouse_cursor cursors[GLFW_INVALID_CURSOR + 1] = {0};
+static RendererBackend requested_renderer = RENDERER_AUTO;
 
 static int
 default_swap_interval(void) {
@@ -40,6 +41,7 @@ default_swap_interval(void) {
 // Must be called with the surface current
 static void
 apply_swap_interval(gpu_surface_t surface, int val) {
+    if (global_state.use_cpu_renderer || !surface) return;
     if (val < 0) val = default_swap_interval();
     gpu_surface_set_swap_interval(surface, val);
 }
@@ -78,6 +80,7 @@ gpu_surface_config(bool transparent) {
 
 static void
 native_surface_changed_callback(GLFWwindow *glfw_window) {
+    if (global_state.use_cpu_renderer) return;
     for (size_t i = 0; i < global_state.num_os_windows; i++) {
         OSWindow *w = global_state.os_windows + i;
         if (w->handle == glfw_window) {
@@ -456,6 +459,10 @@ cocoa_os_window_resized(GLFWwindow *w) {
 // Apply a changed value of the render_interval option to an existing OS Window
 void
 apply_render_interval_to_os_window(OSWindow *w) {
+    if (global_state.use_cpu_renderer) {
+        w->needs_render = true;
+        return;
+    }
     // The swap interval is zero during a live resize, it is restored when the resize ends
     if (!w->handle || !w->gpu_surface || w->live_resize.in_progress) return;
     gpu_surface_t orig_surface = make_os_window_context_current(w);
@@ -469,14 +476,16 @@ change_live_resize_state(OSWindow *w, bool in_progress) {
     if (in_progress != w->live_resize.in_progress) {
         w->live_resize.in_progress = in_progress;
         w->live_resize.num_of_resize_events = 0;
-        // During a live resize the window contents must be presented
-        // immediately, without waiting for the next vertical blank
-        gpu_surface_t orig_surface = make_os_window_context_current(w);
-        apply_swap_interval(w->gpu_surface, in_progress ? 0 : -1);
+        if (!global_state.use_cpu_renderer) {
+            // During a live resize the window contents must be presented
+            // immediately, without waiting for the next vertical blank
+            gpu_surface_t orig_surface = make_os_window_context_current(w);
+            apply_swap_interval(w->gpu_surface, in_progress ? 0 : -1);
 #ifdef __APPLE__
-        cocoa_out_of_sequence_render(w);
+            cocoa_out_of_sequence_render(w);
 #endif
-        if (orig_surface) gpu_make_surface_current(orig_surface);
+            if (orig_surface) gpu_make_surface_current(orig_surface);
+        }
     }
 }
 
@@ -497,9 +506,10 @@ live_resize_callback(GLFWwindow *w, bool started) {
 static void
 framebuffer_size_callback(GLFWwindow *w, int width, int height) {
     if (!set_callback_window(w)) return;
-    // The GPU surface must always match the size of the window framebuffer
-    if (global_state.callback_os_window->gpu_surface && width > 0 && height > 0)
+    // CPU surfaces follow set_gpu_viewport() below, after validating the size.
+    if (global_state.callback_os_window->gpu_surface && width > 0 && height > 0) {
         gpu_surface_resize(global_state.callback_os_window->gpu_surface, (uint32_t)width, (uint32_t)height);
+    }
     if (global_state.callback_os_window->ignore_resize_events) return;
     int min_width, min_height;
     min_size_for_os_window(global_state.callback_os_window, &min_width, &min_height);
@@ -535,6 +545,12 @@ dpi_change_callback(GLFWwindow *w, float x_scale UNUSED, float y_scale UNUSED) {
 static void
 refresh_callback(GLFWwindow *w) {
     if (!set_callback_window(w)) return;
+    if (global_state.use_cpu_renderer) {
+        if (cpu_renderer_on_expose(global_state.callback_os_window)) {
+            global_state.callback_os_window = NULL;
+            return;
+        }
+    }
     if (!global_state.callback_os_window->redraw_count) global_state.callback_os_window->redraw_count++;
     global_state.callback_os_window = NULL;
     request_tick_callback();
@@ -1084,7 +1100,7 @@ unfocus_stale_os_windows(GLFWwindow *focused_window) {
 
 static void
 window_focus_callback(GLFWwindow *w, int focused) {
-    if (focused && global_state.is_apple) unfocus_stale_os_windows(w);
+    if (focused && (global_state.is_apple || !global_state.is_wayland)) unfocus_stale_os_windows(w);
     if (!set_callback_window(w)) return;
 #define osw global_state.callback_os_window
     debug_input("\x1b[35mon_focus_change\x1b[m: window id: 0x%llu focused: %d\n", osw->id, focused);
@@ -1912,6 +1928,10 @@ set_os_window_icon(PyObject UNUSED *self, PyObject *args) {
 // current surface if it was changed, zero otherwise
 gpu_surface_t
 make_os_window_context_current(OSWindow *w) {
+    if (global_state.use_cpu_renderer) {
+        cpu_renderer_set_current_os_window(w);
+        return GPU_NULL_HANDLE;
+    }
     gpu_surface_t current = gpu_get_current_surface();
     if (w->gpu_surface != current) {
         if (!gpu_make_surface_current(w->gpu_surface))
@@ -2490,14 +2510,20 @@ switch_gpu_driver_after_failure(bool is_first_window, const GPUFailure failure) 
 
 static PyObject *
 create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
-    {
+    if (!global_state.use_cpu_renderer) {
         // The GPU driver may still be loading, see glfw_init()
         const char *err = wait_for_gpu_driver();
         if (err) {
-            PyErr_Format(PyExc_RuntimeError, "Failed to load a GPU driver:\n%s", err);
-            return NULL;
+            if (!global_state.is_wayland && !global_state.is_apple && requested_renderer == RENDERER_AUTO) {
+                log_error("Automatically selecting CPU renderer (GPU driver load failed: %s)", err);
+                global_state.use_cpu_renderer = true;
+            } else {
+                PyErr_Format(PyExc_RuntimeError, "Failed to load a GPU driver:\n%s", err);
+                return NULL;
+            }
+        } else {
+            startup_timing("GPU driver loaded");
         }
-        startup_timing("GPU driver loaded");
     }
     int x = INT_MIN, y = INT_MIN, window_state = WINDOW_NORMAL, disallow_override_title = 0, focus_on_show = 1;
     char *wm_class_class, *wm_class_name;
@@ -2612,17 +2638,28 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     const GPUSurfaceConfig surface_config = gpu_surface_config(want_semi_transparent);
 #ifndef __APPLE__
     if (!global_state.is_wayland) {
-        // The GPU driver may need the X11 window to use a particular visual
-        GPUNativeWindow display;
-        native_window_for_gpu(NULL, &display);
-        uint64_t visual_id = 0;
-        if (!gpu_choose_native_visual(&display, &surface_config, &visual_id)) {
-            GPUFailure failure;
-            describe_gpu_failure(failure, "choose an X11 visual for the window");
-            if (switch_gpu_driver_after_failure(is_first_window, failure)) return create_os_window(self, args, kw);
-            return NULL;
+        if (global_state.use_cpu_renderer) {
+            glfwWindowHint(GLFW_X11_VISUAL_ID, 0);
+        } else {
+            // The GPU driver may need the X11 window to use a particular visual
+            GPUNativeWindow display;
+            native_window_for_gpu(NULL, &display);
+            uint64_t visual_id = 0;
+            if (!gpu_choose_native_visual(&display, &surface_config, &visual_id)) {
+                GPUFailure failure;
+                describe_gpu_failure(failure, "choose an X11 visual for the window");
+                if (switch_gpu_driver_after_failure(is_first_window, failure)) return create_os_window(self, args, kw);
+                if (is_first_window && requested_renderer == RENDERER_AUTO) {
+                    PyErr_Clear();
+                    unload_gpu_driver();
+                    log_error("Automatically selecting CPU renderer (%s)", failure);
+                    global_state.use_cpu_renderer = true;
+                    return create_os_window(self, args, kw);
+                }
+                return NULL;
+            }
+            glfwWindowHint(GLFW_X11_VISUAL_ID, (int)visual_id);
         }
-        glfwWindowHint(GLFW_X11_VISUAL_ID, (int)visual_id);
     }
 #endif
     uint32_t bgcolor = OPT(background);
@@ -2712,40 +2749,73 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     }
     // Set titlebar-only mode before the window becomes visible
     if (global_state.is_wayland && (OPT(hide_window_decorations) & 2) && glfwWaylandSetTitlebarHidden) { glfwWaylandSetTitlebarHidden(glfw_window, true); }
-    gpu_surface_t gpu_surface;
-    {
-        GPUNativeWindow native;
-        native_window_for_gpu(glfw_window, &native);
-        int fw = 0, fh = 0;
-        glfwGetFramebufferSize(glfw_window, &fw, &fh);
-        gpu_surface = gpu_surface_create(&native, &surface_config, (uint32_t)MAX(1, fw), (uint32_t)MAX(1, fh));
-        if (!gpu_surface || !gpu_make_surface_current(gpu_surface)) {
-            GPUFailure failure;
-            describe_gpu_failure(failure, "create a GPU surface for the window");
-            if (gpu_surface) gpu_surface_destroy(gpu_surface);
+    gpu_surface_t gpu_surface = GPU_NULL_HANDLE;
+    if (global_state.use_cpu_renderer) {
+        if (is_first_window && !initialize_gpu()) {
             glfwDestroyWindow(glfw_window);
-            if (switch_gpu_driver_after_failure(is_first_window, failure)) return create_os_window(self, args, kw);
+            PyErr_SetString(PyExc_RuntimeError, "Failed to initialize CPU renderer");
             return NULL;
         }
-    }
-    if (is_first_window && !initialize_gpu()) {
-        GPUFailure failure;
-        describe_gpu_failure(failure, "initialize the GPU");
-        gpu_surface_destroy(gpu_surface);
-        glfwDestroyWindow(glfw_window);
-        if (switch_gpu_driver_after_failure(is_first_window, failure)) return create_os_window(self, args, kw);
-        return NULL;
+    } else {
+        {
+            GPUNativeWindow native;
+            native_window_for_gpu(glfw_window, &native);
+            int fw = 0, fh = 0;
+            glfwGetFramebufferSize(glfw_window, &fw, &fh);
+            gpu_surface = gpu_surface_create(&native, &surface_config, (uint32_t)MAX(1, fw), (uint32_t)MAX(1, fh));
+            if (!gpu_surface || !gpu_make_surface_current(gpu_surface)) {
+                GPUFailure failure;
+                describe_gpu_failure(failure, "create a GPU surface for the window");
+                if (gpu_surface) gpu_surface_destroy(gpu_surface);
+                glfwDestroyWindow(glfw_window);
+                if (switch_gpu_driver_after_failure(is_first_window, failure)) return create_os_window(self, args, kw);
+                if (is_first_window && !global_state.is_wayland && !global_state.is_apple && requested_renderer == RENDERER_AUTO) {
+                    PyErr_Clear();
+                    unload_gpu_driver();
+                    log_error("Automatically selecting CPU renderer (%s)", failure);
+                    global_state.use_cpu_renderer = true;
+                    return create_os_window(self, args, kw);
+                }
+                return NULL;
+            }
+        }
+        if (is_first_window && !initialize_gpu()) {
+            GPUFailure failure;
+            describe_gpu_failure(failure, "initialize the GPU");
+            gpu_surface_destroy(gpu_surface);
+            glfwDestroyWindow(glfw_window);
+            if (switch_gpu_driver_after_failure(is_first_window, failure)) return create_os_window(self, args, kw);
+            if (!global_state.is_wayland && !global_state.is_apple && requested_renderer == RENDERER_AUTO) {
+                PyErr_Clear();
+                unload_gpu_driver();
+                log_error("Automatically selecting CPU renderer (%s)", failure);
+                global_state.use_cpu_renderer = true;
+                return create_os_window(self, args, kw);
+            }
+            return NULL;
+        }
+        if (is_first_window && global_state.software_rendering && !global_state.is_wayland && !global_state.is_apple && requested_renderer == RENDERER_AUTO) {
+            log_error("Automatically selecting CPU renderer (replacing software %s GPU driver)", gpu_driver_name());
+            gpu_surface_destroy(gpu_surface);
+            gpu_surface = GPU_NULL_HANDLE;
+            unload_gpu_driver();
+            global_state.software_rendering = false;
+            global_state.use_cpu_renderer = true;
+            initialize_gpu();
+        }
     }
     glfwSetNativeSurfaceChangedCallback(glfw_window, native_surface_changed_callback);
     bool is_semi_transparent = glfwGetWindowAttrib(glfw_window, GLFW_TRANSPARENT_FRAMEBUFFER);
-    // blank the window once so that there is no initial flash of color
-    // changing, in case the background color is not black
-    blank_canvas(is_semi_transparent ? OPT(background_opacity) : 1.0f, OPT(background), true);
-    apply_swap_interval(gpu_surface, -1);
-    // On Wayland the initial swap is allowed only after the first XDG configure event
-    if (glfwAreSwapsAllowed(glfw_window)) {
-        gpu_surface_present(gpu_surface);
-        glfwWindowContentsPresented(glfw_window);
+    if (!global_state.use_cpu_renderer) {
+        // blank the window once so that there is no initial flash of color
+        // changing, in case the background color is not black
+        blank_canvas(is_semi_transparent ? OPT(background_opacity) : 1.0f, OPT(background), true);
+        apply_swap_interval(gpu_surface, -1);
+        // On Wayland the initial swap is allowed only after the first XDG configure event
+        if (glfwAreSwapsAllowed(glfw_window)) {
+            gpu_surface_present(gpu_surface);
+            glfwWindowContentsPresented(glfw_window);
+        }
     }
     glfwSetInputMode(glfw_window, GLFW_LOCK_KEY_MODS, true);
     PyObject *pret = PyObject_CallFunction(pre_show_callback, "N", native_window_handle(glfw_window));
@@ -2768,17 +2838,19 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
         }
     }
     if (is_first_window) {
-        PyObject *ret = PyObject_CallNoArgs(load_programs);
-        if (ret == NULL) return NULL;
-        Py_DECREF(ret);
-        startup_timing("Shaders loaded");
+        if (!global_state.use_cpu_renderer) {
+            PyObject *ret = PyObject_CallNoArgs(load_programs);
+            if (ret == NULL) return NULL;
+            Py_DECREF(ret);
+            startup_timing("Shaders loaded");
+        }
         get_platform_dependent_config_values(glfw_window);
-        if (!global_state.supports_framebuffer_srgb) {
+        if (!global_state.use_cpu_renderer && !global_state.supports_framebuffer_srgb) {
             log_error("The OpenGL drivers dont support GL_FRAMEBUFFER_SRGB this will cause a small rendering performance penalty");
         }
         is_first_window = false;
     }
-    bind_shader_globals_to_current_context();
+    if (!global_state.use_cpu_renderer) bind_shader_globals_to_current_context();
     OSWindow *w = add_os_window();
     w->handle = glfw_window;
     w->gpu_surface = gpu_surface;
@@ -2807,6 +2879,11 @@ create_os_window(PyObject UNUSED *self, PyObject *args, PyObject *kw) {
     if (logo.pixels && logo.width && logo.height && (!lsc || !global_state.is_wayland)) glfwSetWindowIcon(glfw_window, 1, &logo);
     set_glfw_mouse_pointer_shape_in_window(glfw_window, OPT(default_pointer_shape));
     update_os_window_viewport(w, false);
+    if (global_state.use_cpu_renderer) {
+        cpu_renderer_set_current_os_window(w);
+        blank_canvas(is_semi_transparent ? OPT(background_opacity) : 1.0f, OPT(background), true);
+        cpu_renderer_present_os_window(w);
+    }
     glfwSetWindowPosCallback(glfw_window, window_pos_callback);
     // missing size callback
     glfwSetWindowCloseCallback(glfw_window, window_close_callback);
@@ -2935,9 +3012,13 @@ destroy_os_window(OSWindow *w) {
         glfwSetCursor(w->handle, NULL);
         // The GPU objects of the window must be freed while its GPU surface still exists
         release_gpu_resources_for_os_window(w);
-        // The GPU surface must be destroyed before the native window it renders into
-        if (w->gpu_surface) gpu_surface_destroy(w->gpu_surface);
-        w->gpu_surface = GPU_NULL_HANDLE;
+        if (global_state.use_cpu_renderer) {
+            cpu_renderer_destroy_os_window(w);
+        } else {
+            // The GPU surface must be destroyed before the native window it renders into
+            if (w->gpu_surface) gpu_surface_destroy(w->gpu_surface);
+            w->gpu_surface = GPU_NULL_HANDLE;
+        }
         glfwDestroyWindow(w->handle);
     }
     w->handle = NULL;
@@ -3067,14 +3148,20 @@ set_gpu_drivers(PyObject *gpu_drivers, bool debug_rendering) {
 static PyObject *
 glfw_init(PyObject UNUSED *self, PyObject *args) {
     const char *path;
-    int debug_keyboard = 0, debug_rendering = 0, wayland_enable_ime = 0;
+    int debug_keyboard = 0, debug_rendering = 0, wayland_enable_ime = 0, renderer_mode = RENDERER_AUTO;
     PyObject *edge_sf, *gpu_drivers;
-    if (!PyArg_ParseTuple(args, "sOO|ppp", &path, &gpu_drivers, &edge_sf, &debug_keyboard, &debug_rendering, &wayland_enable_ime)) return NULL;
+    if (!PyArg_ParseTuple(args, "sOO|pppi", &path, &gpu_drivers, &edge_sf, &debug_keyboard, &debug_rendering, &wayland_enable_ime, &renderer_mode)) return NULL;
     if (!PyCallable_Check(edge_sf)) {
         PyErr_SetString(PyExc_TypeError, "edge_spacing_func must be a callable");
         return NULL;
     }
-    if (!set_gpu_drivers(gpu_drivers, debug_rendering != 0)) return NULL;
+    requested_renderer = (RendererBackend)renderer_mode;
+#ifdef KITTY_CPU_ONLY
+    global_state.use_cpu_renderer = true;
+#endif
+    if (!global_state.use_cpu_renderer) {
+        if (!set_gpu_drivers(gpu_drivers, debug_rendering != 0)) return NULL;
+    }
     Py_CLEAR(edge_spacing_func);
 #ifdef __APPLE__
     cocoa_set_uncaught_exception_handler();
@@ -3130,19 +3217,37 @@ glfw_init(PyObject UNUSED *self, PyObject *args) {
         const GPUNativeWindow display = wl_display ? (GPUNativeWindow){.platform = GPU_PLATFORM_WAYLAND, .display = wl_display}
                                                    : (GPUNativeWindow){.platform = GPU_PLATFORM_X11, .display = glfwGetX11Display(), .screen = -1};
 #endif
-        // On Wayland, load the driver in a thread, as it is slow, it is waited
-        // for when the first window is created, see wait_for_gpu_driver().
-        // libwayland supports using the connection from multiple threads, X11
-        // connections are not thread safe unless XInitThreads() is called.
-        if (display.platform == GPU_PLATFORM_WAYLAND) err = load_next_gpu_driver_async(&display);
-        else {
-            Py_BEGIN_ALLOW_THREADS;
-            err = load_next_gpu_driver(&display);
-            Py_END_ALLOW_THREADS;
-        }
-        if (err) {
-            PyErr_Format(PyExc_RuntimeError, "Failed to load a GPU driver:\n%s", err);
-            return NULL;
+        if (display.platform == GPU_PLATFORM_X11 && (global_state.use_cpu_renderer || requested_renderer == RENDERER_CPU)) {
+            global_state.use_cpu_renderer = true;
+            err = NULL;
+        } else if (display.platform == GPU_PLATFORM_X11 && requested_renderer == RENDERER_AUTO) {
+            if (has_untried_gpu_drivers()) {
+                Py_BEGIN_ALLOW_THREADS;
+                err = load_next_gpu_driver(&display);
+                Py_END_ALLOW_THREADS;
+            } else {
+                err = "no GPU drivers available";
+            }
+            if (err) {
+                log_error("Automatically selecting CPU renderer (reason: %s)", err);
+                global_state.use_cpu_renderer = true;
+                err = NULL;
+            }
+        } else if (!global_state.use_cpu_renderer) {
+            // On Wayland, load the driver in a thread, as it is slow, it is waited
+            // for when the first window is created, see wait_for_gpu_driver().
+            // libwayland supports using the connection from multiple threads, X11
+            // connections are not thread safe unless XInitThreads() is called.
+            if (display.platform == GPU_PLATFORM_WAYLAND) err = load_next_gpu_driver_async(&display);
+            else {
+                Py_BEGIN_ALLOW_THREADS;
+                err = load_next_gpu_driver(&display);
+                Py_END_ALLOW_THREADS;
+            }
+            if (err) {
+                PyErr_Format(PyExc_RuntimeError, "Failed to load a GPU driver:\n%s", err);
+                return NULL;
+            }
         }
     }
     return Py_BuildValue("OO", ok ? Py_True : Py_False, supports_window_occlusion ? Py_True : Py_False);
@@ -3152,10 +3257,10 @@ static PyObject *
 glfw_terminate(PYNOARG) {
     // The GPU driver may still be loading, it uses the connection to the
     // windowing system, which is closed below. Failures are irrelevant here.
-    wait_for_gpu_driver();
+    if (!global_state.use_cpu_renderer) wait_for_gpu_driver();
     cleanup_shader_resources_on_terminate();
     // Must be done before glfwTerminate() closes the connection to the windowing system
-    if (gpu_driver.driver) gpu_release_native_resources();
+    if (!global_state.use_cpu_renderer && gpu_driver.driver) gpu_release_native_resources();
     for (size_t i = 0; i < arraysz(cursors); i++) {
         if (cursors[i].is_custom && cursors[i].glfw) {
             glfwDestroyCursor(cursors[i].glfw);
@@ -3647,6 +3752,12 @@ is_mouse_hidden(OSWindow *w) {
 
 void
 swap_window_buffers(OSWindow *os_window) {
+    if (global_state.use_cpu_renderer) {
+        cpu_renderer_present_os_window(os_window);
+        os_window->keep_rendering_till_swap = 0;
+        startup_timing_frame_presented();
+        return;
+    }
     if (glfwAreSwapsAllowed(os_window->handle)) {
         if (!gpu_surface_present(os_window->gpu_surface))
             log_error("Failed to present the GPU surface of OS Window: %llu with error: %s", os_window->id, gpu_last_error());

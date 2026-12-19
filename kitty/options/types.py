@@ -45,8 +45,15 @@ choices_for_underline_hyperlinks = typing.Literal['hover', 'always', 'never']
 choices_for_window_logo_position = choices_for_placement_strategy
 choices_for_window_title_bar = typing.Literal['top', 'bottom']
 choices_for_window_title_bar_align = typing.Literal['left', 'center', 'right']
+choices_for_renderer = typing.Literal['auto', 'gl', 'cpu']
+choices_for_cpu_render_color_space = typing.Literal['linear', 'srgb']
+choices_for_cpu_render_image_scaling = typing.Literal['bilinear', 'nearest']
 
 option_names = (
+    'renderer',
+    'cpu_render_threads',
+    'cpu_render_color_space',
+    'cpu_render_image_scaling',
     'action_alias',
     'active_border_color',
     'active_tab_background',
@@ -619,6 +626,10 @@ class Options:
     kitty_mod: int = 5
     linux_bell_theme: str = '__custom'
     linux_display_server: choices_for_linux_display_server = 'auto'
+    renderer: choices_for_renderer = 'auto'
+    cpu_render_threads: int = -1
+    cpu_render_color_space: choices_for_cpu_render_color_space = 'linear'
+    cpu_render_image_scaling: choices_for_cpu_render_image_scaling = 'bilinear'
     listen_on: str = 'none'
     macos_colorspace: choices_for_macos_colorspace = 'srgb'
     macos_custom_beam_cursor: bool = False

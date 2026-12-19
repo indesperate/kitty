@@ -856,7 +856,7 @@ class Boss:
             return False
 
         def doit(token: str = '') -> None:
-            focus_os_window(os_window_id, True, token)
+            focus_os_window(os_window_id, True, token, not if_needed_only)
 
         if is_wayland():
             if not run_with_activation_token(doit):
@@ -4084,7 +4084,9 @@ class Boss:
             if (before := bg_before.get(w.id)) is not None:
                 w.on_background_maybe_changed(before)
             w.refresh(reload_all_gpu_data=True)
-        load_shader_programs.recompile_if_needed()
+        from .fast_data_types import is_cpu_renderer
+        if not is_cpu_renderer():
+            load_shader_programs.recompile_if_needed()
         self.monitor_desktop_session_if_needed()
 
     @ac(

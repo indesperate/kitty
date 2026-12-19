@@ -1112,6 +1112,34 @@ class Parser:
 
     choices_for_linux_display_server = frozenset(('auto', 'wayland', 'x11'))
 
+    def renderer(self, val: str, ans: dict[str, typing.Any]) -> None:
+        val = val.lower()
+        if val not in self.choices_for_renderer:
+            raise ValueError(f"The value {val} is not a valid choice for renderer")
+        ans["renderer"] = val
+
+    choices_for_renderer = frozenset(('auto', 'gl', 'cpu'))
+
+    def cpu_render_threads(self, val: str, ans: dict[str, typing.Any]) -> None:
+        v = val.strip().lower()
+        ans['cpu_render_threads'] = -1 if v == 'auto' else int(v)
+
+    def cpu_render_color_space(self, val: str, ans: dict[str, typing.Any]) -> None:
+        val = val.lower()
+        if val not in self.choices_for_cpu_render_color_space:
+            raise ValueError(f"The value {val} is not a valid choice for cpu_render_color_space")
+        ans["cpu_render_color_space"] = val
+
+    choices_for_cpu_render_color_space = frozenset(('linear', 'srgb'))
+
+    def cpu_render_image_scaling(self, val: str, ans: dict[str, typing.Any]) -> None:
+        val = val.lower()
+        if val not in self.choices_for_cpu_render_image_scaling:
+            raise ValueError(f"The value {val} is not a valid choice for cpu_render_image_scaling")
+        ans["cpu_render_image_scaling"] = val
+
+    choices_for_cpu_render_image_scaling = frozenset(('bilinear', 'nearest'))
+
     def listen_on(self, val: str, ans: dict[str, typing.Any]) -> None:
         ans['listen_on'] = str(val)
 

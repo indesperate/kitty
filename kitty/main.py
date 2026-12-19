@@ -104,6 +104,12 @@ def set_custom_ibeam_cursor() -> None:
 
 
 def load_all_shaders() -> None:
+    from .fast_data_types import get_options, is_cpu_renderer
+
+    if is_cpu_renderer():
+        if get_options().custom_shaders:
+            log_error('Custom shaders are disabled when using the CPU renderer; ignoring custom_shaders')
+        return
     from .shaders.slang import load_shader_programs  # see import_slow_modules() for why this is not imported at the top
 
     try:
@@ -118,11 +124,22 @@ def init_glfw_module(
     debug_rendering: bool = False,
     wayland_enable_ime: bool = True,
     gpu_drivers: Sequence[str] = defaults.gpu_driver,
+    renderer: str = defaults.renderer,
 ) -> None:
-    drivers = available_gpu_drivers(gpu_drivers)
-    if not drivers:
-        raise SystemExit(f'None of the GPU drivers: {", ".join(gpu_drivers)} are available in this build of kitty, check the gpu_driver option')
-    ok, swo = glfw_init(glfw_path(glfw_module), drivers, edge_spacing, debug_keyboard, debug_rendering, wayland_enable_ime)
+    from .fast_data_types import is_cpu_renderer
+
+    env_renderer = os.environ.get('KITTY_RENDERER', '').strip().lower()
+    if env_renderer in ('auto', 'gl', 'opengl', 'cpu'):
+        renderer = 'gl' if env_renderer == 'opengl' else env_renderer
+    want_cpu = is_cpu_renderer() or (glfw_module == 'x11' and renderer == 'cpu')
+    if want_cpu:
+        drivers: Sequence[tuple[str, str, bool]] = ()
+    else:
+        drivers = available_gpu_drivers(gpu_drivers)
+        if not drivers and not (glfw_module == 'x11' and renderer == 'auto'):
+            raise SystemExit(f'None of the GPU drivers: {", ".join(gpu_drivers)} are available in this build of kitty, check the gpu_driver option')
+    renderer_mode = 2 if renderer == 'cpu' else (1 if renderer == 'gl' else 0)
+    ok, swo = glfw_init(glfw_path(glfw_module), drivers, edge_spacing, debug_keyboard, debug_rendering, wayland_enable_ime, renderer_mode)
     if not ok:
         raise SystemExit('GLFW initialization failed')
     supports_window_occlusion(swo)
@@ -130,7 +147,14 @@ def init_glfw_module(
 
 def init_glfw(opts: Options, debug_keyboard: bool = False, debug_rendering: bool = False) -> str:
     glfw_module = 'cocoa' if is_macos else ('wayland' if is_wayland(opts) else 'x11')
-    init_glfw_module(glfw_module, debug_keyboard, debug_rendering, wayland_enable_ime=opts.wayland_enable_ime, gpu_drivers=opts.gpu_driver)
+    init_glfw_module(
+        glfw_module,
+        debug_keyboard,
+        debug_rendering,
+        wayland_enable_ime=opts.wayland_enable_ime,
+        gpu_drivers=opts.gpu_driver,
+        renderer=opts.renderer,
+    )
     return glfw_module
 
 

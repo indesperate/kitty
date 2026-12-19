@@ -789,6 +789,42 @@ resize_debounce_time(PyObject *src, Options *opts) {
 }
 
 static inline void
+convert_cpu_renderer_options(PyObject *py_opts, Options *opts) {
+    opts->renderer = RENDERER_AUTO;
+    opts->cpu_render_threads = -1;
+    opts->cpu_render_color_space = CPU_COLOR_SPACE_LINEAR;
+    opts->cpu_render_image_scaling = CPU_IMAGE_SCALING_BILINEAR;
+
+    PyObject *val = PyObject_GetAttrString(py_opts, "renderer");
+    if (val) {
+        if (PyUnicode_Check(val)) {
+            if (PyUnicode_CompareWithASCIIString(val, "cpu") == 0) opts->renderer = RENDERER_CPU;
+            else if (PyUnicode_CompareWithASCIIString(val, "gl") == 0) opts->renderer = RENDERER_GL;
+            else opts->renderer = RENDERER_AUTO;
+        }
+        Py_DECREF(val);
+    } else PyErr_Clear();
+
+    val = PyObject_GetAttrString(py_opts, "cpu_render_threads");
+    if (val) {
+        if (PyLong_Check(val)) opts->cpu_render_threads = (int)PyLong_AsLong(val);
+        Py_DECREF(val);
+    } else PyErr_Clear();
+
+    val = PyObject_GetAttrString(py_opts, "cpu_render_color_space");
+    if (val) {
+        if (PyUnicode_Check(val) && PyUnicode_CompareWithASCIIString(val, "srgb") == 0) opts->cpu_render_color_space = CPU_COLOR_SPACE_SRGB;
+        Py_DECREF(val);
+    } else PyErr_Clear();
+
+    val = PyObject_GetAttrString(py_opts, "cpu_render_image_scaling");
+    if (val) {
+        if (PyUnicode_Check(val) && PyUnicode_CompareWithASCIIString(val, "nearest") == 0) opts->cpu_render_image_scaling = CPU_IMAGE_SCALING_NEAREST;
+        Py_DECREF(val);
+    } else PyErr_Clear();
+}
+
+static inline void
 free_allocs_in_options(Options *opts) {
     free_menu_map(opts);
     free_url_prefixes(opts);

@@ -204,7 +204,7 @@ run_embedded(RunData *run_data) {
     if (PyStatus_Exception(status)) goto fail;
 #ifdef SET_PYTHON_HOME
 #ifndef __APPLE__
-    char pyhome[256];
+    char pyhome[PATH_MAX + 1];
     safe_snprintf(pyhome, sizeof(pyhome), "%s/%s", run_data->lib_dir, SET_PYTHON_HOME);
     status = PyConfig_SetBytesString(&config, &config.home, pyhome);
     if (PyStatus_Exception(status)) goto fail;

@@ -38,10 +38,12 @@ typedef struct {
 
 typedef struct {
     bool ok, inited, name_owner_changed;
+    bool conn_is_private, filter_added, prefer_session_bus, allow_private_fallback, creating_ctx;
     time_t address_file_mtime;
     DBusConnection *conn;
     const char *input_ctx_path, *address_file_name, *address;
     _GLFWIBUSCursorGeometry last_cursor_geometry;
+    _GLFWIBUSCursorGeometry pending_cursor_geometry;
 } _GLFWIBUSData;
 
 typedef struct {

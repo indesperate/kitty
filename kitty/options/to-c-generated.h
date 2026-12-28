@@ -1836,5 +1836,7 @@ convert_opts_from_python_opts(PyObject *py_opts, Options *opts) {
     if (PyErr_Occurred()) return false;
     convert_from_opts_remap_modifiers(py_opts, opts);
     if (PyErr_Occurred()) return false;
+    convert_cpu_renderer_options(py_opts, opts);
+    if (PyErr_Occurred()) return false;
     return true;
 }

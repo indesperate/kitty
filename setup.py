@@ -296,6 +296,7 @@ class Options:
     dir_for_static_binaries: str = 'build/static'
     skip_code_generation: bool = False
     skip_building_kitten: bool = False
+    cpu_only: bool = False
     clean_for_cross_compile: bool = False
     python_compiler_flags: str = ''
     python_linker_flags: str = ''
@@ -809,6 +810,8 @@ def kitty_env(args: Options) -> Env:
     cflags.extend(pkg_config('fribidi', '--cflags-only-I'))
     platform_libs.extend(pkg_config('fribidi', '--libs'))
     pylib = get_python_flags(args, cflags)
+    if args.cpu_only:
+        cppflags.append('-DKITTY_CPU_ONLY=1')
     libpng = pkg_config('libpng', '--libs')
     lcms2 = pkg_config('lcms2', '--libs')
     ans.ldpaths += pylib + platform_libs + libpng + lcms2 + libcrypto_ldflags + xxhash[1]
@@ -984,6 +987,9 @@ def get_source_specific_cflags(env: Env, src: str) -> List[str]:
                 ans.append('-x86-use-vzeroupper=0')
             else:
                 ans.append('-mno-vzeroupper')
+    elif src in ('kitty/cpu/blit_simd_sse42.c', 'kitty/cpu/blit_simd_avx2.c'):
+        if env.binary_arch.isa in (ISA.AMD64, ISA.X86):
+            ans.append('-msse4.2' if 'sse42' in src else '-mavx2')
     elif src.startswith('3rdparty/base64/lib/arch/'):
         if env.binary_arch.isa in (ISA.AMD64, ISA.X86):
             q = src.split(os.path.sep)
@@ -1176,18 +1182,28 @@ def compile_c_extension(
         compilation_database.add_command(desc, ['dsymutil', real_dest], partial(newer, dsym, real_dest), key=LinkKey(dsym), is_post_link=True)
 
 
-def find_c_files() -> Tuple[List[str], List[str]]:
+def find_c_files(cpu_only: bool = False) -> Tuple[List[str], List[str]]:
     ans, headers = [], []
     d = 'kitty'
     exclude = (
         {'fontconfig.c', 'freetype.c', 'desktop.c', 'freetype_render_ui_text.c'} if is_macos else {'core_text.m', 'cocoa_window.m', 'macos_process_info.c'}
     )
+    if cpu_only:
+        exclude |= {'gpu.c', 'shaders.c'}
     for x in sorted(os.listdir(d)):
         ext = os.path.splitext(x)[1]
         if ext in ('.c', '.m') and os.path.basename(x) not in exclude:
             ans.append(os.path.join('kitty', x))
         elif ext == '.h':
             headers.append(os.path.join('kitty', x))
+    cpu_dir = os.path.join(d, 'cpu')
+    if os.path.isdir(cpu_dir):
+        for x in sorted(os.listdir(cpu_dir)):
+            ext = os.path.splitext(x)[1]
+            if ext == '.c':
+                ans.append(os.path.join(cpu_dir, x))
+            elif ext == '.h':
+                headers.append(os.path.join(cpu_dir, x))
     headers.extend(gpu_api_headers())
     ans.append('kitty/vt-parser-dump.c')
 
@@ -1543,6 +1559,9 @@ def wrapped_kittens() -> str:
 
 
 def build_shaders(args: Options, kitty_exe: str, shaders_dest: str = '') -> None:
+    if args.cpu_only:
+        print('Skipping building of shaders for CPU-only build', flush=True)
+        return
     if args.skip_code_generation:
         print('Skipping building of shaders due to command line option', flush=True)
     else:
@@ -1580,7 +1599,7 @@ def build(args: Options, native_optimizations: bool = True, call_init: bool = Tr
     if call_init:
         init_env_from_args(args, native_optimizations)
 
-    sources, headers = find_c_files()
+    sources, headers = find_c_files(cpu_only=args.cpu_only)
     headers.append(build_ref_map(args.skip_code_generation))
     headers.append(build_cli_parser_specs(args.skip_code_generation))
     compile_c_extension(
@@ -1592,7 +1611,8 @@ def build(args: Options, native_optimizations: bool = True, call_init: bool = Tr
         build_dsym=args.build_dsym,
     )
     compile_glfw(args.compilation_database, args.build_dsym)
-    compile_gpu_drivers(args.compilation_database, args.build_dsym)
+    if not args.cpu_only:
+        compile_gpu_drivers(args.compilation_database, args.build_dsym)
     compile_kittens(args)
     add_builtin_fonts(args)
 
@@ -1657,6 +1677,13 @@ def build_static_kittens(
 ) -> str:
     sys.stdout.flush()
     sys.stderr.flush()
+    if args.skip_building_kitten and (args.skip_code_generation or args.cpu_only):
+        if not for_platform:
+            if for_freeze and not shaders_dest:
+                shaders_dest = os.path.join(launcher_dir, '..', 'Resources' if is_macos else 'lib', 'kitty', 'shaders')
+            build_shaders(args, os.path.join(launcher_dir, appname), shaders_dest)
+        print('Skipping building of the kitten binary because of a command line option. Build is incomplete', file=sys.stderr)
+        return ''
     go = go_cmd()
     if not go:
         raise SystemExit('The go tool was not found on this system. Install Go')
@@ -1955,7 +1982,8 @@ def build_launcher(args: Options, launcher_dir: str = '.', bundle_type: str = 's
         dsym = f'{dest}.dSYM/Contents/Resources/DWARF/{os.path.basename(dest)}'
         args.compilation_database.add_command(desc, ['dsymutil', dest], partial(newer, dsym, dest), key=LinkKey(dsym), is_post_link=True)
     # Needed before the shaders can be compiled, see build_shaders()
-    build_kitty_slangc(args, launcher_dir, bundle_type)
+    if not args.cpu_only:
+        build_kitty_slangc(args, launcher_dir, bundle_type)
     args.compilation_database.build_all()
     return kitty_exe
 
@@ -2653,6 +2681,12 @@ def option_parser() -> argparse.ArgumentParser:  # {{{
         default=Options.skip_building_kitten,
         action='store_true',
         help='Do not build the kitten binary. Useful if you want to build it separately.',
+    )
+    p.add_argument(
+        '--cpu-only',
+        default=Options.cpu_only,
+        action='store_true',
+        help='Build with only the native CPU software renderer (no OpenGL, Vulkan, or shader-slang required).',
     )
     p.add_argument(
         '--clean-for-cross-compile',

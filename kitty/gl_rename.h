@@ -1,0 +1,49 @@
+/*
+ * Copyright (C) 2026 kitty-cpu contributors
+ *
+ * Distributed under terms of the GPL3 license.
+ *
+ * Included at the top of kitty/shaders.c and kitty/gpu.c in dual-backend builds
+ * so their public renderer symbols live under gl_backend_* while kitty/renderer.c
+ * dispatches cleanly between CPU and GPU backends with minimal upstream diff.
+ */
+
+#pragma once
+
+#define initialize_gpu gl_backend_initialize_gpu
+#define cleanup_shader_resources_on_terminate gl_backend_cleanup_shader_resources_on_terminate
+#define bind_shader_globals_to_current_context gl_backend_bind_shader_globals_to_current_context
+#define upload_gamma_lut gl_backend_upload_gamma_lut
+#define create_cell_vao gl_backend_create_cell_vao
+#define create_border_vao gl_backend_create_border_vao
+#define free_vao gl_backend_free_vao
+#define free_texture gl_backend_free_texture
+#define free_framebuffer gl_backend_free_framebuffer
+#define free_layers_render_texture gl_backend_free_layers_render_texture
+#define free_render_targets_for_os_window gl_backend_free_render_targets_for_os_window
+#define create_render_targets_for_os_window gl_backend_create_render_targets_for_os_window
+#define free_pointer_map_texture gl_backend_free_pointer_map_texture
+#define alloc_sprite_map gl_backend_alloc_sprite_map
+#define free_sprite_data gl_backend_free_sprite_data
+#define send_sprite_to_gpu gl_backend_send_sprite_to_gpu
+#define send_image_to_gpu gl_backend_send_image_to_gpu
+#define send_indexed_image_to_gpu gl_backend_send_indexed_image_to_gpu
+#define set_gpu_viewport gl_backend_set_gpu_viewport
+#define blank_canvas gl_backend_blank_canvas
+#define blank_os_window gl_backend_blank_os_window
+#define send_cell_data_to_gpu gl_backend_send_cell_data_to_gpu
+#define screen_needs_rendering_in_layers gl_backend_screen_needs_rendering_in_layers
+#define setup_os_window_for_rendering gl_backend_setup_os_window_for_rendering
+#define draw_cursor_trail_if_needed gl_backend_draw_cursor_trail_if_needed
+#define draw_borders gl_backend_draw_borders
+#define draw_rounded_borders gl_backend_draw_rounded_borders
+#define draw_cells gl_backend_draw_cells
+#define take_screenshot_of_rectangular_region gl_backend_take_screenshot_of_rectangular_region
+#define current_framebuffer_is_ok gl_backend_current_framebuffer_is_ok
+#define init_shader_animation_state gl_backend_init_shader_animation_state
+#define update_custom_shader_animations gl_backend_update_custom_shader_animations
+#define custom_shader_needs_render gl_backend_custom_shader_needs_render
+#define builtin_progress_bar_enabled gl_backend_builtin_progress_bar_enabled
+#define progress_bar_is_animating gl_backend_progress_bar_is_animating
+#define map_pointer_position gl_backend_map_pointer_position
+#define init_shaders gl_backend_init_shaders

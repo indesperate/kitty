@@ -127,9 +127,52 @@ glfw_modifiers_from_ibus_state(uint32_t ibus_key_state) {
 }
 
 static bool
-test_env_var(const char *name, const char *val) {
-    const char *q = getenv(name);
-    return (q && strcmp(q, val) == 0) ? true : false;
+env_contains_ci(const char *name, const char *needle) {
+    const char *val = getenv(name);
+    return (val && val[0] && strcasestr(val, needle) != NULL);
+}
+
+static bool
+detect_ibus_mode(bool *prefer_session_bus, bool *allow_private_fallback) {
+    const bool fcitx_env =
+        env_contains_ci("GTK_IM_MODULE", "fcitx") ||
+        env_contains_ci("QT_IM_MODULE", "fcitx") ||
+        env_contains_ci("QT_IM_MODULES", "fcitx") ||
+        env_contains_ci("XMODIFIERS", "fcitx");
+    const char *mod = getenv("GLFW_IM_MODULE");
+    if (mod && mod[0]) {
+        if (strcmp(mod, "ibus") == 0) {
+            *prefer_session_bus = fcitx_env;
+            *allow_private_fallback = true;
+            return true;
+        }
+        if (strcmp(mod, "fcitx") == 0 || strcmp(mod, "fcitx5") == 0) {
+            *prefer_session_bus = true;
+            *allow_private_fallback = false;
+            return true;
+        }
+        return false;
+    }
+    if (fcitx_env) {
+        *prefer_session_bus = true;
+        *allow_private_fallback = false;
+        return true;
+    }
+    return false;
+}
+
+static bool
+has_session_bus_available(void) {
+    const char *sb_addr = getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (sb_addr && sb_addr[0]) return true;
+    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
+    if (xdg_rt && xdg_rt[0]) {
+        char path[PATH_MAX];
+        struct stat st;
+        int n = snprintf(path, sizeof(path), "%s/bus", xdg_rt);
+        if (n > 0 && (size_t)n < sizeof(path) && stat(path, &st) == 0 && S_ISSOCK(st.st_mode)) return true;
+    }
+    return false;
 }
 
 static size_t
@@ -232,10 +275,24 @@ send_text(const char *text, GLFWIMEState ime_state) {
 
 // Connection handling {{{
 
+static bool request_input_context(_GLFWIBUSData *ibus);
+
+static void
+unregister_input_context(_GLFWIBUSData *ibus) {
+    if (ibus->conn && ibus->input_ctx_path) {
+        dbus_connection_unregister_object_path(ibus->conn, ibus->input_ctx_path);
+    }
+    free((void *)ibus->input_ctx_path);
+    ibus->input_ctx_path = NULL;
+    ibus->ok = false;
+    ibus->creating_ctx = false;
+    ibus->last_cursor_geometry.valid = false;
+}
+
 static DBusHandlerResult
 message_handler(DBusConnection *conn UNUSED, DBusMessage *msg, void *user_data) {
     // To monitor signals from IBUS, use
-    //  dbus-monitor --address `ibus address` "type='signal',interface='org.freedesktop.IBus.InputContext'"
+    //  dbus-monitor --address `ibus address` "type='signal',interface='org.freedesktop.IBus.InputContext'"
     _GLFWIBUSData *ibus = (_GLFWIBUSData *)user_data;
     (void)ibus;
     const char *text;
@@ -266,23 +323,57 @@ message_handler(DBusConnection *conn UNUSED, DBusMessage *msg, void *user_data) 
 static DBusHandlerResult
 ibus_on_owner_change(DBusConnection *conn UNUSED, DBusMessage *msg, void *user_data) {
     if (dbus_message_is_signal(msg, "org.freedesktop.DBus", "NameOwnerChanged")) {
-        const char *name;
-        const char *old_owner;
-        const char *new_owner;
+        const char *name = NULL;
+        const char *old_owner = NULL;
+        const char *new_owner = NULL;
 
         if (!dbus_message_get_args(msg, NULL, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old_owner, DBUS_TYPE_STRING, &new_owner, DBUS_TYPE_INVALID)) {
             return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
         }
 
-        if (strcmp(name, "org.freedesktop.IBus") != 0) { return DBUS_HANDLER_RESULT_NOT_YET_HANDLED; }
+        if (!name || strcmp(name, IBUS_SERVICE) != 0) { return DBUS_HANDLER_RESULT_NOT_YET_HANDLED; }
 
         _GLFWIBUSData *ibus = (_GLFWIBUSData *)user_data;
-        ibus->name_owner_changed = true;
-
-        return DBUS_HANDLER_RESULT_HANDLED;
+        if (!new_owner || !new_owner[0]) {
+            const bool was_ok = ibus->ok;
+            unregister_input_context(ibus);
+            ibus->name_owner_changed = false;
+            if (was_ok) send_text("", GLFW_IME_PREEDIT_CHANGED);
+        } else if (!ibus->conn_is_private) {
+            ibus->name_owner_changed = false;
+            request_input_context(ibus);
+        } else {
+            ibus->ok = false;
+            ibus->name_owner_changed = true;
+        }
     }
 
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+}
+
+static void
+close_connection(_GLFWIBUSData *ibus) {
+    unregister_input_context(ibus);
+    if (ibus->conn) {
+        if (ibus->filter_added) {
+            dbus_connection_remove_filter(ibus->conn, ibus_on_owner_change, ibus);
+            ibus->filter_added = false;
+        }
+        if (ibus->conn_is_private) {
+            glfw_dbus_close_connection(ibus->conn);
+        }
+        ibus->conn = NULL;
+        ibus->conn_is_private = false;
+    }
+}
+
+static void
+attach_owner_watch(_GLFWIBUSData *ibus) {
+    if (!ibus->conn || ibus->filter_added) return;
+    dbus_bus_add_match(ibus->conn, "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.IBus'", NULL);
+    if (dbus_connection_add_filter(ibus->conn, ibus_on_owner_change, ibus, NULL)) {
+        ibus->filter_added = true;
+    }
 }
 
 static const char *
@@ -334,13 +425,17 @@ get_ibus_address_file_name(void) {
         offset = snprintf(ans, sizeof(ans), "%s/.config", conf_env);
     }
     DBusError err;
+    dbus_error_init(&err);
     char *key = dbus_try_get_local_machine_id(&err);
     if (!key) {
-        _glfwInputError(
-            GLFW_PLATFORM_ERROR,
-            "Cannot connect to IBUS as could not get DBUS local machine id with error %s: %s",
-            err.name ? err.name : "",
-            err.message ? err.message : "");
+        if (!has_session_bus_available()) {
+            _glfwInputError(
+                GLFW_PLATFORM_ERROR,
+                "Cannot connect to IBUS as could not get DBUS local machine id with error %s: %s",
+                err.name ? err.name : "",
+                err.message ? err.message : "");
+        }
+        dbus_error_free(&err);
         return NULL;
     }
     snprintf(ans + offset, sizeof(ans) - offset, "/ibus/bus/%s-%s-%s", key, host, disp_num);
@@ -355,7 +450,11 @@ read_ibus_address(_GLFWIBUSData *ibus) {
     struct stat s;
     FILE *addr_file = fopen(ibus->address_file_name, "r");
     if (!addr_file) {
-        _glfwInputError(GLFW_PLATFORM_ERROR, "Failed to open IBUS address file: %s with error: %s", ibus->address_file_name, strerror(errno));
+        if (errno != ENOENT || !has_session_bus_available()) {
+            _glfwInputError(GLFW_PLATFORM_ERROR, "Failed to open IBUS address file: %s with error: %s", ibus->address_file_name, strerror(errno));
+        } else {
+            debug("IBUS address file %s not found, will try D-Bus session bus\n", ibus->address_file_name);
+        }
         return false;
     }
     int stat_result = fstat(fileno(addr_file), &s);
@@ -363,8 +462,8 @@ read_ibus_address(_GLFWIBUSData *ibus) {
     while (fgets(buf, sizeof(buf), addr_file)) {
         if (strncmp(buf, "IBUS_ADDRESS=", sizeof("IBUS_ADDRESS=") - 1) == 0) {
             size_t sz = strlen(buf);
-            if (buf[sz - 1] == '\n') buf[sz - 1] = 0;
-            if (buf[sz - 2] == '\r') buf[sz - 2] = 0;
+            if (sz > 0 && buf[sz - 1] == '\n') buf[--sz] = 0;
+            if (sz > 0 && buf[sz - 1] == '\r') buf[--sz] = 0;
             found = true;
             break;
         }
@@ -387,19 +486,18 @@ read_ibus_address(_GLFWIBUSData *ibus) {
 
 void
 input_context_created(DBusMessage *msg, const DBusError *err, void *data) {
+    _GLFWIBUSData *ibus = (_GLFWIBUSData *)data;
+    ibus->creating_ctx = false;
     if (err) {
         _glfwInputError(GLFW_PLATFORM_ERROR, "IBUS: Failed to create input context with error: %s: %s", err->name, err->message);
         return;
     }
+    if (!ibus->conn) return;
     const char *path = NULL;
     if (!glfw_dbus_get_args(msg, "Failed to get IBUS context path from reply", DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID)) return;
-    _GLFWIBUSData *ibus = (_GLFWIBUSData *)data;
-    free((void *)ibus->input_ctx_path);
+    unregister_input_context(ibus);
     ibus->input_ctx_path = _glfw_strdup(path);
     if (!ibus->input_ctx_path) return;
-    ibus->last_cursor_geometry.valid = false;
-    dbus_bus_add_match(ibus->conn, "type='signal',interface='org.freedesktop.DBus', member='NameOwnerChanged'", NULL);
-    dbus_connection_add_filter(ibus->conn, ibus_on_owner_change, ibus, free);
     dbus_bus_add_match(ibus->conn, "type='signal',interface='org.freedesktop.IBus.InputContext'", NULL);
     DBusObjectPathVTable ibus_vtable = {.message_function = message_handler};
     dbus_connection_try_register_object_path(ibus->conn, ibus->input_ctx_path, &ibus_vtable, ibus, NULL);
@@ -410,29 +508,21 @@ input_context_created(DBusMessage *msg, const DBusError *err, void *data) {
     ibus->ok = true;
     const _GLFWwindow *focused = _glfwFocusedWindow();
     glfw_ibus_set_focused(ibus, focused != NULL && !focused->imeDisabled);
-    glfw_ibus_set_cursor_geometry(ibus, 0, 0, 0, 0);
-    debug("Connected to IBUS daemon for IME input management\n");
+    if (ibus->pending_cursor_geometry.valid) {
+        _GLFWIBUSCursorGeometry p = ibus->pending_cursor_geometry;
+        glfw_ibus_set_cursor_geometry(ibus, p.x, p.y, p.w, p.h);
+    } else {
+        glfw_ibus_set_cursor_geometry(ibus, 0, 0, 0, 0);
+    }
+    debug("Connected to IBUS service (%s) for IME input management\n", ibus->conn_is_private ? "private-bus" : "session-bus");
 }
 
 static bool
-setup_connection(_GLFWIBUSData *ibus) {
+request_input_context(_GLFWIBUSData *ibus) {
+    if (!ibus->conn || ibus->creating_ctx) return ibus->creating_ctx;
+    unregister_input_context(ibus);
     const char *client_name = "GLFW_Application";
-    const char *address_file_name = get_ibus_address_file_name();
-    ibus->ok = false;
-    if (!address_file_name) return false;
-    free((void *)ibus->address_file_name);
-    ibus->address_file_name = _glfw_strdup(address_file_name);
-    if (!read_ibus_address(ibus)) return false;
-    if (ibus->conn) {
-        glfw_dbus_close_connection(ibus->conn);
-        ibus->conn = NULL;
-    }
-    debug("Connecting to IBUS daemon @ %s for IME input management\n", ibus->address);
-    ibus->conn = glfw_dbus_connect_to(ibus->address, "Failed to connect to the IBUS daemon, with error", "ibus", true);
-    if (!ibus->conn) return false;
-    free((void *)ibus->input_ctx_path);
-    ibus->input_ctx_path = NULL;
-    ibus->last_cursor_geometry.valid = false;
+    ibus->creating_ctx = true;
     if (!glfw_dbus_call_method_with_reply(
             ibus->conn,
             IBUS_SERVICE,
@@ -445,57 +535,117 @@ setup_connection(_GLFWIBUSData *ibus) {
             DBUS_TYPE_STRING,
             &client_name,
             DBUS_TYPE_INVALID)) {
+        ibus->creating_ctx = false;
         return false;
     }
     return true;
+}
+
+static bool
+setup_session_bus_connection(_GLFWIBUSData *ibus, bool keep_watch_if_unowned) {
+    if (!has_session_bus_available()) return false;
+    DBusConnection *sb = glfw_dbus_session_bus();
+    if (!sb || !dbus_connection_get_is_connected(sb)) return false;
+    close_connection(ibus);
+    ibus->conn = sb;
+    ibus->conn_is_private = false;
+    attach_owner_watch(ibus);
+    if (dbus_bus_name_has_owner(sb, IBUS_SERVICE, NULL)) {
+        debug("Connecting to IBUS service on D-Bus session bus (Fcitx5 / Flatpak IBus) for IME input management\n");
+        return request_input_context(ibus);
+    }
+    if (!keep_watch_if_unowned) close_connection(ibus);
+    return false;
+}
+
+static bool
+setup_private_ibus_connection(_GLFWIBUSData *ibus) {
+    const char *address_file_name = get_ibus_address_file_name();
+    if (!address_file_name) return false;
+    free((void *)ibus->address_file_name);
+    ibus->address_file_name = _glfw_strdup(address_file_name);
+    if (!ibus->address_file_name || !read_ibus_address(ibus)) return false;
+    if (ibus->address && strstr(ibus->address, "/run/flatpak/bus") != NULL) {
+        debug("IBUS address %s points inside Flatpak sandbox, using D-Bus session bus instead\n", ibus->address);
+        return false;
+    }
+    debug("Connecting to IBUS daemon @ %s for IME input management\n", ibus->address);
+    DBusConnection *priv = glfw_dbus_connect_to(ibus->address, "Failed to connect to the IBUS daemon, with error", "ibus", true);
+    if (!priv) return false;
+    close_connection(ibus);
+    ibus->conn = priv;
+    ibus->conn_is_private = true;
+    attach_owner_watch(ibus);
+    return request_input_context(ibus);
+}
+
+static bool
+setup_connection(_GLFWIBUSData *ibus) {
+    ibus->name_owner_changed = false;
+    if (ibus->prefer_session_bus) {
+        if (setup_session_bus_connection(ibus, !ibus->allow_private_fallback)) return true;
+        if (ibus->allow_private_fallback && setup_private_ibus_connection(ibus)) return true;
+        if (!ibus->conn) setup_session_bus_connection(ibus, true);
+        return ibus->conn != NULL;
+    }
+    if (setup_private_ibus_connection(ibus)) return true;
+    return setup_session_bus_connection(ibus, true);
 }
 
 
 void
 glfw_connect_to_ibus(_GLFWIBUSData *ibus) {
     if (ibus->inited) return;
-    if (!test_env_var("GLFW_IM_MODULE", "ibus")) return;
+    bool prefer_session_bus = false, allow_private_fallback = false;
+    if (!detect_ibus_mode(&prefer_session_bus, &allow_private_fallback)) return;
     ibus->inited = true;
+    ibus->prefer_session_bus = prefer_session_bus;
+    ibus->allow_private_fallback = allow_private_fallback;
     ibus->name_owner_changed = false;
     setup_connection(ibus);
 }
 
 void
 glfw_ibus_terminate(_GLFWIBUSData *ibus) {
-    if (ibus->conn) {
-        glfw_dbus_close_connection(ibus->conn);
-        ibus->conn = NULL;
-    }
+    close_connection(ibus);
 #define F(x)                   \
     if (ibus->x) {             \
         free((void *)ibus->x); \
         ibus->x = NULL;        \
     }
-    F(input_ctx_path);
     F(address);
     F(address_file_name);
 #undef F
 
     ibus->ok = false;
+    ibus->inited = false;
 }
 
 static bool
 check_connection(_GLFWIBUSData *ibus) {
     if (!ibus->inited) return false;
-    if (ibus->conn && dbus_connection_get_is_connected(ibus->conn) && !ibus->name_owner_changed) return ibus->ok;
-    struct stat s;
-    ibus->name_owner_changed = false;
-    if (stat(ibus->address_file_name, &s) != 0 || s.st_mtime != ibus->address_file_mtime) {
-        if (!read_ibus_address(ibus)) return false;
-        return setup_connection(ibus);
+    if (ibus->conn && dbus_connection_get_is_connected(ibus->conn) && !ibus->name_owner_changed) {
+        if (ibus->ok) return true;
+        if (!ibus->conn_is_private || ibus->creating_ctx) return false;
     }
-    return false;
+    ibus->name_owner_changed = false;
+    if (ibus->conn_is_private && ibus->address_file_name) {
+        struct stat s;
+        if (stat(ibus->address_file_name, &s) != 0 || s.st_mtime != ibus->address_file_mtime) {
+            return setup_connection(ibus) && ibus->ok;
+        }
+        return false;
+    }
+    if (!ibus->conn || !dbus_connection_get_is_connected(ibus->conn)) {
+        setup_connection(ibus);
+    }
+    return ibus->ok;
 }
 
 
 void
 glfw_ibus_dispatch(_GLFWIBUSData *ibus) {
-    if (ibus->conn) glfw_dbus_dispatch(ibus->conn);
+    if (ibus->conn && ibus->conn_is_private) glfw_dbus_dispatch(ibus->conn);
 }
 // }}}
 
@@ -513,6 +663,7 @@ glfw_ibus_set_focused(_GLFWIBUSData *ibus, bool focused) {
 
 void
 glfw_ibus_set_cursor_geometry(_GLFWIBUSData *ibus, int x, int y, int w, int h) {
+    ibus->pending_cursor_geometry = (_GLFWIBUSCursorGeometry){.x = x, .y = y, .w = w, .h = h, .valid = true};
     // Skip duplicate updates (e.g. pre-edit text changes while the anchor
     // cell is unchanged) so the IME candidate window is not needlessly repositioned.
     _GLFWIBUSCursorGeometry *g = &ibus->last_cursor_geometry;

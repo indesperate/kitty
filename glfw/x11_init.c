@@ -121,6 +121,7 @@ detectEWMH(void) {
                                        \
     S(NET_WORKAREA)                    \
     S(NET_CURRENT_DESKTOP)             \
+    S(NET_WM_DESKTOP)                  \
     S(NET_ACTIVE_WINDOW)               \
     S(NET_FRAME_EXTENTS)               \
     S(NET_REQUEST_FRAME_EXTENTS)       \
@@ -140,7 +141,7 @@ detectEWMH(void) {
     S(NET_WM_ACTION_BELOW)             \
     S(NET_WM_ACTION_ABOVE_BELOW)
 
-    static const char *atom_names[40] = {
+    static const char *atom_names[] = {
 #define S(x) "_" #x,
         ALL_ATOMS};
 #undef S
@@ -510,6 +511,7 @@ initExtensions(void) {
 
     // Custom selection property atom
     _glfw.x11.GLFW_SELECTION = XInternAtom(_glfw.x11.display, "GLFW_SELECTION", False);
+    _glfw.x11.GLFW_TIME_PROP = XInternAtom(_glfw.x11.display, "GLFW_TIME_PROP", False);
 
     // ICCCM standard clipboard atoms
     _glfw.x11.TARGETS = XInternAtom(_glfw.x11.display, "TARGETS", False);

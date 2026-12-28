@@ -327,7 +327,7 @@ add_os_window(void) {
 // rendered.
 static bool
 os_window_can_have_gpu_resources(const OSWindow *os_window) {
-    return os_window->gpu_surface != GPU_NULL_HANDLE;
+    return global_state.use_cpu_renderer ? (os_window->handle != NULL) : (os_window->gpu_surface != GPU_NULL_HANDLE);
 }
 
 static id_type
@@ -723,6 +723,12 @@ recreate_gpu_resources_for_os_window(OSWindow *w) {
 // current context nothing is deleted at all.
 void
 release_gpu_resources_for_os_window(OSWindow *w) {
+    if (global_state.use_cpu_renderer) {
+        if (!w->handle) return;
+        make_os_window_context_current(w);
+        free_gpu_resources_for_os_window(w);
+        return;
+    }
     if (!w->gpu_surface) return;
     make_os_window_context_current(w);
     free_gpu_resources_for_os_window(w);

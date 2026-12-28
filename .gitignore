@@ -15,6 +15,7 @@
 /fonts/
 /shaders/
 /linux-package/
+/dist/
 /kitty.app/
 /glad/out/
 /kitty/launcher/kitt*
